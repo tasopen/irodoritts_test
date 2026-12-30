@@ -1,0 +1,108 @@
+name: Irodori-TTS Experiment
+
+on:
+  workflow_dispatch:
+    inputs:
+      text_file:
+        description: "読み上げるテキストファイル (リポジトリ内のパス)"
+        required: false
+        default: "texts/sample_300.txt"
+      style_caption:
+        description: "話し方のスタイルキャプション"
+        required: false
+        default: "明るく落ち着いたニュースキャスターの話し方。テンポよく、明瞭に読み上げる。"
+      seed:
+        description: "乱数シード (空ならランダム)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  # 再現性のため Irodori-TTS のコミットを固定する
+  IRODORI_TTS_COMMIT: ee0d11b343646317a147f5ffc7afc01452ed309b
+  IRODORI_TTS_MODEL: Aratako/Irodori-TTS-v5-Small-MF
+
+jobs:
+  synthesize:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "latest"
+          enable-cache: true
+
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --fix-missing ffmpeg
+
+      - name: Clone Irodori-TTS
+        run: |
+          git clone https://github.com/Aratako/Irodori-TTS.git /tmp/Irodori-TTS
+          cd /tmp/Irodori-TTS
+          git checkout "$IRODORI_TTS_COMMIT"
+
+      - name: Install Irodori-TTS (CPU)
+        working-directory: /tmp/Irodori-TTS
+        run: uv sync --extra cpu
+
+      - name: Cache Hugging Face models
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-irodori-v5-small-mf-${{ runner.os }}-v1
+
+      # モデル本体 (約4.8GB) とコーデックを事前に取得する。
+      # ネットワークが不安定な場合に備えてリトライする。
+      - name: Pre-download models
+        working-directory: /tmp/Irodori-TTS
+        run: |
+          set -euo pipefail
+          for i in 1 2 3; do
+            uv run --no-sync python - <<'PY' && break
+          from huggingface_hub import snapshot_download
+          snapshot_download("Aratako/Irodori-TTS-v5-Small-MF")
+          snapshot_download("Aratako/Semantic-DACVAE-Japanese-32dim")
+          snapshot_download("sony/silentcipher")
+          PY
+            echo "download failed, retrying ($i/3)..."
+            sleep 10
+          done
+
+      - name: Synthesize
+        id: synth
+        working-directory: /tmp/Irodori-TTS
+        run: |
+          set -euo pipefail
+          TEXT="$(cat "$GITHUB_WORKSPACE/${{ inputs.text_file }}")"
+          mkdir -p "$GITHUB_WORKSPACE/outputs"
+          ARGS=(
+            --hf-checkpoint "$IRODORI_TTS_MODEL"
+            --text "$TEXT"
+            --style-caption "${{ inputs.style_caption }}"
+            --output-wav "$GITHUB_WORKSPACE/outputs/sample.wav"
+          )
+          if [ -n "${{ inputs.seed }}" ]; then
+            ARGS+=(--seed "${{ inputs.seed }}")
+          fi
+          uv run --no-sync python infer.py "${ARGS[@]}"
+
+      - name: Convert to MP3
+        run: |
+          ffmpeg -y -i outputs/sample.wav -b:a 128k outputs/sample.mp3
+          ls -la outputs/
+
+      - name: Upload audio artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: irodori-tts-sample
+          path: outputs/
+          retention-days: 14

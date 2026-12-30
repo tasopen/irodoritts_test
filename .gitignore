@@ -1,0 +1,7 @@
+# モデル重み (4.8GB) は git 管理外
+models/
+Irodori-TTS/
+outputs/
+.venv/
+__pycache__/
+*.pyc
